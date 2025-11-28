@@ -7,7 +7,8 @@ def get_args():
     parser.add_argument('--expert_class', type=str, required=True, help='Expert class name to use for the benchmark.')
     parser.add_argument('--expert_model', type=str, default='Qwen/Qwen3-0.6B', help='Expert model name to use for the benchmark, can be a local model or a Huggingface model.')
     parser.add_argument('--expert_model_question_generator', type=str, default='Qwen/Qwen3-4B-Instruct-2507', help='You can set a separate model for the follow-up question generator, can be a local model or a Huggingface model.')
-    
+
+    parser.add_argument('--experience_file', type=str, required=True) 
     parser.add_argument('--patient_module', type=str, default='patient', help='file name where the patient class is implemented.')
     parser.add_argument('--patient_class', type=str, required=True, help='Patient class name to use for the benchmark.')
     parser.add_argument('--patient_model', type=str, default='Qwen/Qwen3-0.6B', help='Patient model name to use for the benchmark, can be a local model or a Huggingface model.')

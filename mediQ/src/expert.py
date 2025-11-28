@@ -2,7 +2,8 @@ import random
 import importlib
 import logging
 import expert_functions
-from deepseek_inference_wrapper import DeepseekMediqInferenceWrapper
+import json
+from deepseek_inference_wrapper import DeepseekMediqInferenceWrapper, TrainingFreeMediqInferenceWrapper
 
 class Expert:
     """
@@ -257,6 +258,66 @@ class RareMethod1LucasVer(Expert):
             user_prompt=formatted_prompt,
             num_rollouts=getattr(self.args, "deepseek_num_rollouts", None),
             evaluator_name=getattr(self.args, "deepseek_evaluator", None),
+        )
+        if result.get("error"):
+            if self.logger:
+                self.logger.warning("[DeepseekMCTSExpert] Wrapper error: %s", result["error"])
+            # return self._fallback_response(patient_state)
+
+        choice = result.get("best_choice") or result.get("freq_choice")
+        print(f"mcts return is result {result}")
+        if not choice:
+            if self.logger:
+                self.logger.warning("[DeepseekMCTSExpert] No choice returned, falling back to implicit expert.")
+            # return self._fallback_response(patient_state)
+        usage = result.get("usage", {"input_tokens": 0, "output_tokens": 0})
+
+        return {
+            "type": "choice",
+            "letter_choice": choice,
+            "confidence": 'very confident',
+            "usage": usage,
+        }
+
+    def _fallback_response(self, patient_state):
+        """Fallback to the implicit abstention expert if DeepSeek fails."""
+        basic = BasicExpert(self.args, self.inquiry, self.options)
+        return basic.respond(patient_state)
+    
+
+class TrainingFreeGRPOExpert(Expert):
+    """
+    answer paitent's question directly with mcts without question asking
+    """
+    def __init__(self, args, inquiry, options):
+        super().__init__(args, inquiry, options)
+        num_rollouts = getattr(args, "deepseek_num_rollouts", 1)
+        dataset_name = getattr(args, "deepseek_evaluator", "MedQA")
+        prompts_root = getattr(args, "deepseek_prompts_root", 'prompts')
+        data_root = getattr(args, "deepseek_data_root", None)
+        model_ckpt = getattr(args, "deepseek_model_ckpt", "deepseek-chat")
+        if args.experience_file:
+            fp = open(args.experience_file,'r')
+            self.experience = json.load(fp)
+        else:
+            self.experience = None
+        self.deepseek_wrapper = TrainingFreeMediqInferenceWrapper(
+            options_dict=options,
+            num_rollouts=num_rollouts,
+            dataset_name=dataset_name,
+            model_ckpt=model_ckpt,
+            prompts_root=prompts_root,
+            data_root=data_root,
+        )
+        self.logger = logging.getLogger("detail_logger")
+
+    def respond(self, patient_state):
+        formatted_prompt = self.deepseek_wrapper.format_question(self.inquiry, patient_state,self.options)
+        result = self.deepseek_wrapper.run(
+            user_prompt=formatted_prompt,
+            num_rollouts=getattr(self.args, "deepseek_num_rollouts", None),
+            evaluator_name=getattr(self.args, "deepseek_evaluator", None),
+            experience=self.experience
         )
         if result.get("error"):
             if self.logger:

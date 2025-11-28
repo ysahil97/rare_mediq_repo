@@ -13,6 +13,7 @@ from eval_src import Evaluator as evaluator_module  # noqa: E402
 from run_src.MCTS_for_reasoning_plus import Generator, search_for_answers  # noqa: E402
 from run_src.rstar_utils import GeneratorError  # noqa: E402
 
+from youtu_agent.training_free_grpo.main import infer_mediq
 
 def _build_deepseek_args(
     *,
@@ -171,11 +172,11 @@ class DeepseekMediqInferenceWrapper:
             self.args.num_rollouts = num_rollouts
 
     @staticmethod
-    def format_question(inquiry: str, patient_state: Dict[str, Any],options_dict) -> str:
+    def format_question(inquiry: str, patient_state: Dict[str, Any],options_dict,experience) -> str:
         """
         first role, patient_state, inquiry, option
         """
-        role = """You are a medical doctor trying to reason through a real-life clinical case. Based on your understanding of basic and clinical science, medical knowledge, and mechanisms underlying health, disease, patient care, and modes of therapy, respond according to the task specified by the user. Base your response on the current and standard practices referenced in medical guidelines. A patient comes into the clinic presenting with a symptom as described in the conversation log below"""
+        role = """You are a medical doctor trying to reason through a real-life clinical case. Based on your understanding of basic and clinical science, medical knowledge, medical experience set and mechanisms underlying health, disease, patient care, and modes of therapy, respond according to the task specified by the user. Base your response on the current and standard practices referenced in medical guidelines. A patient comes into the clinic presenting with a symptom as described in the conversation log below"""
 
         segments = [role,]
         initial_info = patient_state.get("initial_info")
@@ -191,6 +192,13 @@ class DeepseekMediqInferenceWrapper:
                 conv_lines.append(f"Doctor Q{idx}: {qa.get('question', '')}")
                 conv_lines.append(f"Patient A{idx}: {qa.get('answer', '')}")
             segments.append("Conversation history:\n" + "\n".join(conv_lines))
+
+        # Adding experiences
+        if experience:
+            exp = []
+            for e in experience:
+                exp.append(e)
+            segments.append("Doctor Experience:\n"+"\n".join(exp))
         return "\n\n".join(filter(None, segments))
 
     def run(
@@ -212,7 +220,7 @@ class DeepseekMediqInferenceWrapper:
         self._ensure_configuration(num_rollouts=num_rollouts, evaluator_name=evaluator_name)
         options_dict = options or self.options
         if not options_dict:
-            raise ValueError("DeepseekInferenceWrapper requires multiple-choice options.")
+            raise ValueError("TrainingFreeInferenceWrapper requires multiple-choice options.")
 
         if question_id is None:
             self.question_counter += 1
@@ -222,6 +230,7 @@ class DeepseekMediqInferenceWrapper:
         prev_tokens = getattr(self.generator.io, "token_counter", 0)
 
         try:
+
             best_choice, freq_choice, choice_info, solution_nodes, solutions = search_for_answers(
                 args=self.args,
                 user_question=user_prompt,
@@ -257,6 +266,147 @@ class DeepseekMediqInferenceWrapper:
             "error": None,
         }
 
+
+class TrainingFreeMediqInferenceWrapper(DeepseekMediqInferenceWrapper):
+    """
+    Thin utility that mirrors the DeepSeek demo configuration and exposes a
+    `run` helper returning the tuple from `search_for_answers`.
+    """
+    def __init__(
+        self,
+        *,
+        options_dict: Optional[Dict[str, str]] = None,
+        num_rollouts: int = 2,
+        dataset_name: str = "MedQA",
+        model_ckpt: str = "deepseek-chat",
+        prompts_root: Optional[str] = "prompts",
+        data_root: Optional[str] = None,
+        note: str = "training_free_mediq_wrapper",
+    ):
+        self.options = options_dict or {}
+        self.prompts_root = str(prompts_root) if prompts_root else str(REPO_ROOT / "prompts")
+        self.data_root = str(data_root) if data_root else str(REPO_ROOT / "data")
+        self.model_ckpt = model_ckpt
+        self.note = note
+        self.question_counter = 0
+        self._initialize_components(num_rollouts=num_rollouts, dataset_name=dataset_name)
+
+
+    def _initialize_components(self, *, num_rollouts: int, dataset_name: str):
+        self.args = _build_deepseek_args(
+            num_rollouts=num_rollouts,
+            dataset_name=dataset_name,
+            model_ckpt=self.model_ckpt,
+            prompts_root=self.prompts_root,
+            data_root=self.data_root,
+            note=self.note,
+        )
+        self.evaluator = _load_evaluator(dataset_name)
+        # DeepSeek API only needs the checkpoint name; tokenizer stays None.
+        # self.generator = Generator(self.args, tokenizer=None, model=self.args.model_ckpt, evaluator=self.evaluator)
+        self.dataset_name = dataset_name
+
+    @staticmethod
+    def format_question(inquiry: str, patient_state: Dict[str, Any],options_dict) -> str:
+        """
+        first role, patient_state, inquiry, option
+        """
+        role = """You are a medical doctor trying to reason through a real-life clinical case. Based on your understanding of basic and clinical science, medical knowledge, medical experience set and mechanisms underlying health, disease, patient care, and modes of therapy, respond according to the task specified by the user. Base your response on the current and standard practices referenced in medical guidelines. A patient comes into the clinic presenting with a symptom as described in the conversation log below"""
+
+        segments = [role,]
+        initial_info = patient_state.get("initial_info")
+        if initial_info:
+            segments.append(f"Initial patient information: {initial_info}")
+        segments.append(inquiry)
+        options_text = f'A: {options_dict["A"]}, B: {options_dict["B"]}, C: {options_dict["C"]}, D: {options_dict["D"]}'
+        segments.append(options_text)
+        history = patient_state.get("interaction_history") or []
+        if history:
+            conv_lines = []
+            for idx, qa in enumerate(history, start=1):
+                conv_lines.append(f"Doctor Q{idx}: {qa.get('question', '')}")
+                conv_lines.append(f"Patient A{idx}: {qa.get('answer', '')}")
+            segments.append("Conversation history:\n" + "\n".join(conv_lines))
+
+        # Adding experiences
+        # if experience:
+        #     exp = []
+        #     for e in experience:
+        #         exp.append(e)
+        #     segments.append("Doctor Experience:\n"+"\n".join(exp))
+        return "\n\n".join(filter(None, segments))
+
+    def run(
+        self,
+        *,
+        user_prompt: str,
+        options: Optional[Dict[str, str]] = None,
+        num_rollouts: Optional[int] = None,
+        evaluator_name: Optional[str] = None,
+        gt_answer: str = "",
+        question_id: Optional[int] = None,
+        experience: Optional[Dict] = None, 
+    ) -> Dict[str, Any]:
+        """
+        
+        Execute the DeepSeek-powered MCTS search and return the raw RARe tuple in a dict.
+        """
+        # Lucas this is the temporary way to include option in prompt 
+
+        self._ensure_configuration(num_rollouts=num_rollouts, evaluator_name=evaluator_name)
+        options_dict = options or self.options
+        if not options_dict:
+            raise ValueError("TrainingFreeInferenceWrapper requires multiple-choice options.")
+
+        if question_id is None:
+            self.question_counter += 1
+            question_id = self.question_counter
+
+        # prev_calls = getattr(self.generator.io, "call_counter", 0)
+        # prev_tokens = getattr(self.generator.io, "token_counter", 0)
+
+        try:
+            # args = {
+
+            # }
+            ud = {"problem": user_prompt}
+            res,best_choice = infer_mediq('medqa',experience,ud)
+            # best_choice, freq_choice, choice_info, solution_nodes, solutions = search_for_answers(
+            #     args=self.args,
+            #     user_question=user_prompt,
+            #     question_id=question_id,
+            #     gt_answer=gt_answer or "",
+            #     generator=self.generator,
+            #     options=options_dict,
+            # )
+        except GeneratorError as exc:
+            return {
+                "best_choice": None,
+                "freq_choice": None,
+                "choice_info": {},
+                "solution_nodes": [],
+                "solutions": [],
+                "usage": {"input_tokens": 0, "output_tokens": 0, "call_count": 0},
+                "error": str(exc),
+            }
+
+        # usage = {
+        #     "input_tokens": 0,
+        #     "output_tokens": max(getattr(self.generator.io, "token_counter", 0) - prev_tokens, 0),
+        #     "call_count": max(getattr(self.generator.io, "call_counter", 0) - prev_calls, 0),
+        # }
+        # TODO: fix usage for llm in training-free
+        usage = {}
+
+        return {
+            "best_choice": best_choice,
+            "freq_choice": "",
+            "choice_info": {},
+            "solution_nodes": [],
+            "solutions": [],
+            "usage": usage,
+            "error": None,
+        }
 
 def run_deepseek_mcts(
     user_prompt: str,
