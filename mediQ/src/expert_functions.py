@@ -7,7 +7,8 @@ from typing import Any, Dict, List, Optional
 
 import prompts
 import expert_basics
-
+# from youtu_agent.training_free_grpo.main import infer_mediq
+from deepseek_inference_wrapper import DeepseekMediqInferenceWrapper, TrainingFreeMediqInferenceWrapper
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.append(str(REPO_ROOT))
@@ -19,6 +20,7 @@ from eval_src import Evaluator as evaluator_module
 
 PROB_THRESHOLD = 0.8
 SCALE_THRESHOLD = 4.0
+
 
 def answer_to_idx(answer):
     return ord(answer) - ord("A")
@@ -329,6 +331,78 @@ def scale_abstention_decision(patient_state, rationale_generation, inquiry, opti
     }
 
 
+def scale_abstention_decision_experience(patient_state, rationale_generation, inquiry, options_dict, abstain_threshold, **kwargs):
+    """
+    Likert abstention strategy based on the current patient state.
+    This function prompts the model to produce a likert scale confidence score of how confident it is in its decision, then decide abstention based on a cutoff
+    """
+    if not abstain_threshold: abstain_threshold = SCALE_THRESHOLD
+
+    # Get the response from the expert system
+    prompt_key = "scale_RG" if rationale_generation else "scale"
+    abstain_task_prompt = prompts.expert_system[prompt_key]
+
+    patient_info = patient_state["initial_info"]
+    conv_log = '\n'.join([f"{prompts.expert_system['question_word']}: {qa['question']}\n{prompts.expert_system['answer_word']}: {qa['answer']}" for qa in patient_state["interaction_history"]])
+    options_text = f'A: {options_dict["A"]}, B: {options_dict["B"]}, C: {options_dict["C"]}, D: {options_dict["D"]}'
+    
+    if kwargs['experience']:
+        exp = '\n'.join([idx+": "+e for idx,e in kwargs['experience'].items()])
+    else: 
+        exp = 'None'
+
+    # first get the model's abstention decision
+    prompt_abstain = prompts.expert_system["curr_template_experience"].format(patient_info, exp, conv_log if conv_log != '' else 'None', inquiry, options_text, abstain_task_prompt)
+
+    messages = [
+        {"role": "system", "content": prompts.expert_system["meditron_system_msg"]},
+        {"role": "user", "content": prompt_abstain}
+    ]
+    print(f"<problem feed to scale expert>: {messages}")
+    response_text, conf_score, log_probs, num_tokens = expert_basics.expert_response_scale_score(messages, abstain_threshold=abstain_threshold, **kwargs)
+    abstain_decision = conf_score < abstain_threshold
+    log_info(f"[ABSTENTION PROMPT]: {messages}")
+    log_info(f"[ABSTENTION RESPONSE]: {response_text}\n")
+    messages.append({"role": "assistant", "content": response_text})
+
+    # second, no matter what the model's abstention decision is, get an intermediate answer for evaluation and analysis
+    prompt_answer = prompts.expert_system["curr_template_experience"].format(patient_info, exp,conv_log if conv_log != '' else 'None', inquiry, options_text, prompts.expert_system["answer"])
+    messages_answer = [
+        {"role": "system", "content": prompts.expert_system["meditron_system_msg"]},
+        {"role": "user", "content": prompt_answer}
+    ]
+    response_text, letter_choice, num_tokens_answer = expert_basics.expert_response_choice(messages_answer, options_dict, **kwargs)
+    num_tokens["input_tokens"] += num_tokens_answer["input_tokens"]
+    num_tokens["output_tokens"] += num_tokens_answer["output_tokens"]
+
+    deepseek_wrapper = TrainingFreeMediqInferenceWrapper(
+            options_dict=options_dict,
+            num_rollouts=1,
+            dataset_name="MedQA",
+            model_ckpt="deepseek-chat",
+    )
+    formatted_prompt = deepseek_wrapper.format_question(inquiry, patient_state,options_dict)
+    result = deepseek_wrapper.run(
+        user_prompt=formatted_prompt,
+        num_rollouts=1,
+        evaluator_name="MedQA",
+        experience=kwargs['experience']
+    )
+    letter_choice = result.get("best_choice") or result.get("freq_choice")
+    print(f"training-free return is result {result}")
+    if not letter_choice:
+        # if self.logger:
+        print("[DeepseekMCTSExpert] No choice returned, falling back to implicit expert.")
+        # return self._fallback_response(patient_state)
+    log_info(f"[SCALE ABSTAIN RETURN]: abstain: {abstain_decision}, confidence: {conf_score}, letter_choice: {letter_choice}, usage: {num_tokens}\n")
+    return {
+        "abstain": abstain_decision,
+        "confidence": conf_score,
+        "usage": num_tokens,
+        "messages": messages,
+        "letter_choice": letter_choice,
+    }
+
 
 def question_generation(patient_state, inquiry, options_dict, messages, independent_modules, **kwargs):
     task_prompt = prompts.expert_system["atomic_question_improved"]
@@ -338,6 +412,38 @@ def question_generation(patient_state, inquiry, options_dict, messages, independ
         conv_log = '\n'.join([f"{prompts.expert_system['question_word']}: {qa['question']}\n{prompts.expert_system['answer_word']}: {qa['answer']}" for qa in patient_state["interaction_history"]])
         options_text = f'A: {options_dict["A"]}, B: {options_dict["B"]}, C: {options_dict["C"]}, D: {options_dict["D"]}'
         prompt = prompts.expert_system["curr_template"].format(patient_info, conv_log, inquiry, options_text, task_prompt)
+
+        messages = [
+            {"role": "system", "content": prompts.expert_system["meditron_system_msg"]},
+            {"role": "user", "content": prompt}
+        ]
+    else:
+        messages.append({"role": "user", "content": task_prompt})
+
+    response_text, atomic_question, num_tokens = expert_basics.expert_response_question(messages, **kwargs)
+    log_info(f"[ATOMIC QUESTION PROMPT]: {messages}")
+    log_info(f"[ATOMIC QUESTION RESPONSE]: {atomic_question}\n")
+    messages.append({"role": "assistant", "content": atomic_question})
+
+    log_info(f"[ATOMIC QUESTION RETURN]: {atomic_question}, usage: {num_tokens}\n")
+    return {
+        "atomic_question": atomic_question,
+        "messages": messages,
+        "usage": num_tokens,
+    }
+
+
+def question_generation_experience(patient_state, inquiry, options_dict, messages, independent_modules, **kwargs):
+    task_prompt = prompts.expert_system["atomic_question_improved"]
+    if kwargs['experience']:
+        exp = '\n'.join([idx+": "+e for idx,e in kwargs['experience'].items()])
+    else: 
+        exp = 'None'
+    if independent_modules:
+        patient_info = patient_state["initial_info"]
+        conv_log = '\n'.join([f"{prompts.expert_system['question_word']}: {qa['question']}\n{prompts.expert_system['answer_word']}: {qa['answer']}" for qa in patient_state["interaction_history"]])
+        options_text = f'A: {options_dict["A"]}, B: {options_dict["B"]}, C: {options_dict["C"]}, D: {options_dict["D"]}'
+        prompt = prompts.expert_system["curr_template_experience"].format(patient_info, exp, conv_log, inquiry, options_text, task_prompt)
 
         messages = [
             {"role": "system", "content": prompts.expert_system["meditron_system_msg"]},

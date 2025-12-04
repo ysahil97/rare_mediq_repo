@@ -19,7 +19,7 @@ class Expert:
         # Decision-making based on the initial information, history of interactions, current inquiry, and options
         raise NotImplementedError
     
-    def ask_question(self, patient_state, prev_messages):
+    def ask_question(self, patient_state, prev_messages,experience=None):
         # Generate a question based on the current patient state
         kwargs = {
             "patient_state": patient_state,
@@ -36,6 +36,7 @@ class Expert:
             "top_logprobs": self.args.top_logprobs,
             "api_account": self.args.api_account,
             "api_base_url": self.args.api_base_url,
+            "experience" : experience
         }
         return expert_functions.question_generation(**kwargs)
     
@@ -345,6 +346,73 @@ class TrainingFreeGRPOExpert(Expert):
         return basic.respond(patient_state)
 
 
+class ScaleExpertTrainingFree(ScaleExpert):
+    def __init__(self, args, inquiry, options):
+        super().__init__(args, inquiry, options)
+        num_rollouts = getattr(args, "deepseek_num_rollouts", 1)
+        dataset_name = getattr(args, "deepseek_evaluator", "MedQA")
+        prompts_root = getattr(args, "deepseek_prompts_root", 'prompts')
+        data_root = getattr(args, "deepseek_data_root", None)
+        model_ckpt = getattr(args, "deepseek_model_ckpt", "deepseek-chat")
+        if args.experience_file:
+            fp = open(args.experience_file,'r')
+            self.experience = json.load(fp)
+        else:
+            self.experience = None
+        # self.deepseek_wrapper = TrainingFreeMediqInferenceWrapper(
+        #     options_dict=options,
+        #     num_rollouts=num_rollouts,
+        #     dataset_name=dataset_name,
+        #     model_ckpt=model_ckpt,
+        #     prompts_root=prompts_root,
+        #     data_root=data_root,
+        # )
+        self.logger = logging.getLogger("detail_logger")
+
+    def ask_question_experience(self, patient_state, prev_messages,experience=None):
+            # Generate a question based on the current patient state
+            kwargs = {
+                "patient_state": patient_state,
+                "inquiry": self.inquiry,
+                "options_dict": self.options,
+                "messages": prev_messages,
+                "independent_modules": self.args.independent_modules,
+                "model_name": self.args.expert_model_question_generator,
+                "use_vllm": self.args.use_vllm,
+                "use_api": self.args.use_api,
+                "temperature": self.args.temperature,
+                "max_tokens": self.args.max_tokens,
+                "top_p": self.args.top_p,
+                "top_logprobs": self.args.top_logprobs,
+                "api_account": self.args.api_account,
+                "api_base_url": self.args.api_base_url,
+                "experience" : experience
+            }
+            return expert_functions.question_generation(**kwargs)
+
+    def respond(self, patient_state):
+        # Decision-making based on the initial information, history of interactions, current inquiry, and options
+        kwargs = self.get_abstain_kwargs(patient_state)
+        kwargs['experience'] = self.experience
+        abstain_response_dict = expert_functions.scale_abstention_decision_experience(**kwargs)
+        if abstain_response_dict["abstain"] == False:
+            return {
+                "type": "choice",
+                "letter_choice": abstain_response_dict["letter_choice"],
+                "confidence": abstain_response_dict["confidence"],
+                "usage": abstain_response_dict["usage"]
+            }
+        
+        question_response_dict = self.ask_question_experience(patient_state, abstain_response_dict["messages"],experience=self.experience)
+        abstain_response_dict["usage"]["input_tokens"] += question_response_dict["usage"]["input_tokens"]
+        abstain_response_dict["usage"]["output_tokens"] += question_response_dict["usage"]["output_tokens"]
+        return {
+            "type": "question",
+            "question": question_response_dict["atomic_question"],
+            "letter_choice": abstain_response_dict["letter_choice"],
+            "confidence": abstain_response_dict["confidence"],
+            "usage": abstain_response_dict["usage"]
+        }
 
 
     

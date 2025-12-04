@@ -80,7 +80,16 @@ CONVERSATION LOG:
 {}
 QUESTION: {}
 OPTIONS: {}
-YOUR TASK: {}"""
+YOUR TASK: {}""",
+    "curr_template_experience": """A patient comes into the clinic presenting with a symptom as described in the conversation log below:
+    
+PATIENT INFORMATION: {}
+DOCTOR EXPERIENCE: {}
+CONVERSATION LOG:
+{}
+QUESTION: {}
+OPTIONS: {}
+YOUR TASK: {}""", 
     
 }
 
